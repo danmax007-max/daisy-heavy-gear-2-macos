@@ -552,13 +552,21 @@ final class BuilderModel: ObservableObject {
         }
 
         let pyVenv = venvDir.appendingPathComponent("bin/python")
-        if !fm.fileExists(atPath: pyVenv.path) {
+        let isNewVenv = !fm.fileExists(atPath: pyVenv.path)
+        if isNewVenv {
             let py3 = findExecutable("python3")!
             appendLog("Creating Python virtualenv at \(venvDir.path)...")
             try runProcess(py3, args: ["-m", "venv", venvDir.path])
+        }
+
+        let capstoneMissing = (try? runProcessOutput(pyVenv.path, args: ["-c", "import capstone"])) == nil
+        if isNewVenv || capstoneMissing {
             let pip = venvDir.appendingPathComponent("bin/pip").path
+            appendLog("Installing Python dependencies (pip, capstone) in \(venvDir.path)...")
+            try runProcess(pip, args: ["install", "--upgrade", "pip", "capstone"])
             let req = daisyDir.appendingPathComponent("requirements.txt")
             if fm.fileExists(atPath: req.path) {
+                appendLog("Installing DAISY requirements from \(req.path)...")
                 try runProcess(pip, args: ["install", "-r", req.path])
             }
         }
