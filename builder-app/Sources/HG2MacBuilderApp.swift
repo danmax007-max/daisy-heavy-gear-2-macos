@@ -321,13 +321,47 @@ final class BuilderModel: ObservableObject {
                 if !fm.fileExists(atPath: cfgDst.path) {
                     try? fm.copyItem(at: cfgSrc, to: cfgDst)
                 }
+                let shellDir = findCaseInsensitiveDir(named: "Shell", under: extractedDir, maxDepth: 1)
+                    ?? extractedDir.appendingPathComponent("Shell", isDirectory: true)
+                let textsDir = findCaseInsensitiveDir(named: "texts", under: shellDir, maxDepth: 1)
+                    ?? shellDir.appendingPathComponent("texts", isDirectory: true)
+                try fm.createDirectory(at: textsDir, withIntermediateDirectories: true)
+                let shellOpts = textsDir.appendingPathComponent("OPTIONS.CFG")
+                if !fm.fileExists(atPath: shellOpts.path) {
+                    try? fm.copyItem(at: cfgSrc, to: shellOpts)
+                    appendLog("Copied \(cfgSrc.lastPathComponent) to Shell/texts/OPTIONS.CFG")
+                }
+            } else if let cfgSrc = findCaseInsensitiveFile(named: "options.cfg", under: setupDir, maxDepth: 1) {
+                let shellDir = findCaseInsensitiveDir(named: "Shell", under: extractedDir, maxDepth: 1)
+                    ?? extractedDir.appendingPathComponent("Shell", isDirectory: true)
+                let textsDir = findCaseInsensitiveDir(named: "texts", under: shellDir, maxDepth: 1)
+                    ?? shellDir.appendingPathComponent("texts", isDirectory: true)
+                try fm.createDirectory(at: textsDir, withIntermediateDirectories: true)
+                let shellOpts = textsDir.appendingPathComponent("OPTIONS.CFG")
+                if !fm.fileExists(atPath: shellOpts.path) {
+                    try? fm.copyItem(at: cfgSrc, to: shellOpts)
+                }
             }
-            // Optional: extract earpds.dll from Setup/iasinst.exe via Wine/CrossOver if available
+
+            // Extract core .zfs data archives from Setup/zip/ (alp.zfs, rim555.zfs, rim565.zfs)
+            if let zipDir = findCaseInsensitiveDir(named: "zip", under: setupDir, maxDepth: 1),
+               let contents = try? fm.contentsOfDirectory(at: zipDir, includingPropertiesForKeys: nil) {
+                let zips = contents.filter { $0.pathExtension.lowercased() == "zip" }
+                for zipURL in zips {
+                    appendLog("Extracting archive \(zipURL.lastPathComponent) into \(extractedDir.path)...")
+                    try runProcess("/usr/bin/unzip", args: ["-o", "-q", zipURL.path, "-d", extractedDir.path])
+                }
+            }
+
+            // Extract earpds.dll directly from Setup/iasinst.exe (fallback to Wine/CrossOver)
             if findCaseInsensitiveFile(named: "earpds.dll", under: extractedDir, maxDepth: 1) == nil,
-               let iasInst = findCaseInsensitiveFile(named: "iasinst.exe", under: setupDir, maxDepth: 1),
-               let wineBin = findWineBinary() {
-                appendLog("Extracting EAR DirectSound driver (earpds.dll) via Wine/CrossOver...")
-                tryExtractViaWine(wineBin: wineBin, installer: iasInst, args: ["/s"], extractedDir: extractedDir)
+               let iasInst = findCaseInsensitiveFile(named: "iasinst.exe", under: setupDir, maxDepth: 1) {
+                if extractEarpdsFromIasInst(iasInstURL: iasInst, into: extractedDir) {
+                    appendLog("Extracted earpds.dll directly from Setup/iasinst.exe")
+                } else if let wineBin = findWineBinary() {
+                    appendLog("Extracting EAR DirectSound driver (earpds.dll) via Wine/CrossOver...")
+                    tryExtractViaWine(wineBin: wineBin, installer: iasInst, args: ["/s"], extractedDir: extractedDir)
+                }
             }
             return
         }
@@ -409,6 +443,62 @@ final class BuilderModel: ObservableObject {
                 appendLog("Installed earpds.dll from Wine prefix.")
             }
         }
+    }
+
+    private func extractEarpdsFromIasInst(iasInstURL: URL, into extractedDir: URL) -> Bool {
+        guard let data = try? Data(contentsOf: iasInstURL) else { return false }
+        let count = data.count
+        func readU16(_ off: Int) -> UInt16 {
+            UInt16(data[off]) | (UInt16(data[off + 1]) << 8)
+        }
+        func readU32(_ off: Int) -> UInt32 {
+            UInt32(data[off]) | (UInt32(data[off + 1]) << 8) | (UInt32(data[off + 2]) << 16) | (UInt32(data[off + 3]) << 24)
+        }
+
+        let mzSig = Data([0x4d, 0x5a, 0x90, 0x00])
+        let marker = Data("earpds.dll\0_EAR_DLL_".utf8)
+        var searchStart = 0x1000
+        while searchStart + 64 < count, let mzRange = data.range(of: mzSig, in: searchStart..<count) {
+            let base = mzRange.lowerBound
+            searchStart = base + 4
+            if base + 0x40 > count { continue }
+            let eLfanew = Int(readU32(base + 0x3c))
+            if eLfanew < 0x40 || eLfanew > 0x1000 || base + eLfanew + 24 > count { continue }
+            let peBase = base + eLfanew
+            guard data[peBase] == 0x50 && data[peBase + 1] == 0x45 && data[peBase + 2] == 0 && data[peBase + 3] == 0 else {
+                continue
+            }
+            let machine = readU16(peBase + 4)
+            let characteristics = readU16(peBase + 22)
+            // Must be x86 32-bit DLL (IMAGE_FILE_DLL = 0x2000)
+            guard machine == 0x014c && (characteristics & 0x2000) != 0 else { continue }
+            let nSections = Int(readU16(peBase + 6))
+            let optHeaderSize = Int(readU16(peBase + 20))
+            let secTable = peBase + 24 + optHeaderSize
+            if nSections == 0 || nSections > 32 || secTable + nSections * 40 > count { continue }
+
+            var rawEnd = 0
+            for i in 0..<nSections {
+                let s = secTable + i * 40
+                let sizeOfRawData = Int(readU32(s + 16))
+                let ptrToRawData = Int(readU32(s + 20))
+                if ptrToRawData >= 0 && sizeOfRawData >= 0 {
+                    rawEnd = max(rawEnd, ptrToRawData + sizeOfRawData)
+                }
+            }
+            guard rawEnd > 0x1000 && base + rawEnd <= count else { continue }
+            let peSlice = data.subdata(in: base..<(base + rawEnd))
+            if peSlice.range(of: marker) != nil {
+                let dst = extractedDir.appendingPathComponent("earpds.dll")
+                do {
+                    try peSlice.write(to: dst)
+                    return true
+                } catch {
+                    return false
+                }
+            }
+        }
+        return false
     }
 
     private func findCaseInsensitiveDir(named target: String, under root: URL, maxDepth: Int) -> URL? {
@@ -607,8 +697,34 @@ final class BuilderModel: ObservableObject {
     }
 
     private func stageGameEnvironment(extractedDir: URL, outputDir: URL, enable4K: Bool) throws {
+        // Ensure config.ear points CDSRC locally
+        let configEar = extractedDir.appendingPathComponent("config.ear")
+        if !fm.fileExists(atPath: configEar.path) {
+            try? "CDSRC=.\r\n".write(to: configEar, atomically: true, encoding: .utf8)
+            appendLog("Created config.ear (CDSRC=.)")
+        }
+
+        // Ensure Shell/texts/OPTIONS.CFG exists before resolution update
+        let shellDir = findCaseInsensitiveDir(named: "Shell", under: extractedDir, maxDepth: 1)
+            ?? extractedDir.appendingPathComponent("Shell", isDirectory: true)
+        let textsDir = findCaseInsensitiveDir(named: "texts", under: shellDir, maxDepth: 1)
+            ?? shellDir.appendingPathComponent("texts", isDirectory: true)
+        try fm.createDirectory(at: textsDir, withIntermediateDirectories: true)
+        let shellOptsPath = findCaseInsensitiveFile(named: "OPTIONS.CFG", under: textsDir, maxDepth: 1)
+            ?? textsDir.appendingPathComponent("OPTIONS.CFG")
+        if !fm.fileExists(atPath: shellOptsPath.path) {
+            if let rootOpts = findCaseInsensitiveFile(named: "options.cfg", under: extractedDir, maxDepth: 1) {
+                try? fm.copyItem(at: rootOpts, to: shellOptsPath)
+                appendLog("Copied options.cfg to Shell/texts/OPTIONS.CFG")
+            } else {
+                let defaultOpts = "OPTIONS {\r\nParticles\t2\r\nShadows\t2\r\nSpecularLighting\t1\r\nDetailTexture\t1\r\nClippingPlane\t-1\r\nTrilinearFiltering\t0\r\nColorDepth\t16\r\nMusic\t50\r\nVoiceOver\t50\r\nSoundEffects\t50\r\nShellVolume\t3\r\nSoundQuality\t1\r\nDefaultVideoCard\t\"\"\r\nScreenResolutionWH\t640\t480\r\n}\r\n"
+                try? defaultOpts.write(to: shellOptsPath, atomically: true, encoding: .utf8)
+                appendLog("Created default Shell/texts/OPTIONS.CFG")
+            }
+        }
+
         // Update OPTIONS.CFG if present
-        if enable4K, let optsURL = findCaseInsensitiveFile(named: "OPTIONS.CFG", under: extractedDir.appendingPathComponent("Shell"), maxDepth: 2) {
+        if enable4K, let optsURL = findCaseInsensitiveFile(named: "OPTIONS.CFG", under: shellDir, maxDepth: 2) {
             var text = try String(contentsOf: optsURL, encoding: .utf8)
             if let regex = try? NSRegularExpression(pattern: "ScreenResolutionWH\\s+\\d+\\s+\\d+") {
                 let range = NSRange(text.startIndex..<text.endIndex, in: text)
