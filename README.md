@@ -77,3 +77,34 @@ Double-click `Launch Heavy Gear 2.command` or run from Terminal:
 ./"Launch Heavy Gear 2.command"
 ```
 You will be prompted `Enable Metal Performance HUD? [y/N]:` before entering fullscreen at `3840x2160`.
+
+---
+
+## Automated Rebuild with Google Antigravity
+
+If you deleted local build artifacts (`daisy/`, `daisy-venv/`, `Output/`) or cloned [`danmax007-max/daisy-heavy-gear-2-macos`](https://github.com/danmax007-max/daisy-heavy-gear-2-macos) on a fresh Apple Silicon Mac and placed your extracted game files in `./HeavyGear2_Extracted` (plus ripped CD tracks `./HeavyGear2_Extracted/Music/track02.wav`..`track19.wav`), paste this prompt into **Google Antigravity** inside the repository root:
+
+````markdown
+Rebuild Heavy Gear II (`Heavy Gear 2.app`, Apple Silicon `arm64`) inside the current repository workspace (`$PWD`), which is a clone of `danmax007-max/daisy-heavy-gear-2-macos`. Execute each step and verify outputs:
+
+1. **Check Prerequisites & User Game Files:**
+   - Verify Xcode Command Line Tools (`xcode-select -p`), `python3`, `git`, Homebrew `ffmpeg` (`/opt/homebrew/bin/ffmpeg`), and `i686-w64-mingw32-gcc` (`brew install mingw-w64` if missing).
+   - Confirm `./HeavyGear2_Extracted/Heavy Gear 2.exe`, `hg2sim.dll`, `shell.dll`, and `./HeavyGear2_Extracted/Music/track02.wav`..`track19.wav` exist (stop and tell me what is missing if any original game files are absent).
+
+2. **Prepare `nullmoth/daisy` (`ad7f83d`), Venv & Runtime Patches:**
+   - If `./daisy` is not present, clone `https://github.com/nullmoth/daisy.git` into `./daisy` and check out commit `ad7f83d`.
+   - Run `./patches/apply_daisy_patches.sh ./daisy` to apply `./patches/daisy-hg2-arm64.patch` and copy `d3d6.m` / `ddraw_priv.h` into `./daisy/runtime/`.
+   - Create `./daisy-venv` with `python3 -m venv ./daisy-venv` and install DAISY's Python dependencies (`pip install -r ./daisy/requirements.txt` or packages required by `tools/build.py`).
+
+3. **Compile Stubs, Configure 4K & Build `Heavy Gear 2.app` (`arm64`):**
+   - Back up original `HeavyGear2_Extracted/anet2.dll` and `HeavyGear2_Extracted/Dxver.dll` into `./Backup_Packed/` if not already backed up, then compile our clean-room stubs:
+     - `i686-w64-mingw32-gcc -m32 -O2 -shared -nostdlib -Wl,--entry,_DllMain@12 stubs/anet2_stub.c stubs/anet2_stub.def -o HeavyGear2_Extracted/anet2.dll`
+     - `i686-w64-mingw32-gcc -m32 -O2 -shared -nostdlib -Wl,--entry,_DllMain@12 stubs/dxver_stub.c stubs/dxver_stub.def -o HeavyGear2_Extracted/Dxver.dll`
+   - Ensure `HeavyGear2_Extracted/Shell/texts/OPTIONS.CFG` has `ScreenResolutionWH	3840	2160` and `ColorDepth	16`.
+   - Stage CD check asset (`Output/CD_D/SETUP/LOOP.WAV`, symlink `Output/drive_d -> Output/CD_D`, `Output/data -> ../HeavyGear2_Extracted`) and fonts in `Output/WINDOWS/fonts/` (`arial.ttf`, `Eum_____.ttf`, `Eub_____.ttf`, `s017016d.ttf` if present).
+   - Run `cd daisy && DAISY_ARCH=arm64 MACOSX_DEPLOYMENT_TARGET=13.0 ../daisy-venv/bin/python -I -B tools/build.py ../HeavyGear2_Extracted ../Output/build_cache "Heavy Gear 2.exe" --auto --arch arm64`, verify `Output/Heavy Gear 2.app` builds cleanly, and ad-hoc sign it with `codesign -s - -f --deep "../Output/Heavy Gear 2.app"`.
+
+4. **Update Launcher & Run 6-Second Smoke Check:**
+   - Update `./Launch Heavy Gear 2.command` so its `cd` and `exec` paths match the current workspace directory (`$PWD`) while keeping the `Enable Metal Performance HUD? [y/N]:` prompt (`MTL_HUD_ENABLED=1`), and run `chmod +x "./Launch Heavy Gear 2.command"`.
+   - Launch `PE2_WINDOWED=1 PE2_TRACE=1 DAISY_DD_TRACE=1 "./Output/Heavy Gear 2.app/Contents/MacOS/HeavyGear2"` for 6 seconds, then terminate cleanly (`NO_STRAY_PROCS`) and confirm `d3d6: Metal Direct3DDevice3 created (3840x2160)` succeeds with zero errors.
+````
