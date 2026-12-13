@@ -283,7 +283,7 @@ final class BuilderModel: ObservableObject {
         }
         appendLog("Mounted ISO at \(mountPoint.path)")
 
-        // Stage CD check asset (SETUP/LOOP.WAV) directly from disc if present
+        // Stage CD check asset (Setup/loop.wav -> CD_D/SETUP/LOOP.WAV) directly from disc
         if let loopSrc = findCaseInsensitiveFile(named: "LOOP.WAV", under: mountPoint, maxDepth: 2) {
             let cdSetup = outputDir
                 .appendingPathComponent("CD_D", isDirectory: true)
@@ -296,29 +296,141 @@ final class BuilderModel: ObservableObject {
             }
         }
 
-        // Handle InstallShield CABs if present, plus copy flat disc folders/files
-        let cab1 = findCaseInsensitiveFile(named: "data1.cab", under: mountPoint, maxDepth: 2)
-        if let cabURL = cab1 {
+        // Strategy 1: Native Heavy Gear II disc layout (Setup/data + Setup/data_e + Setup/movies)
+        if let setupDir = findCaseInsensitiveDir(named: "Setup", under: mountPoint, maxDepth: 1),
+           let setupData = findCaseInsensitiveDir(named: "data", under: setupDir, maxDepth: 1),
+           findCaseInsensitiveFile(named: "Heavy Gear 2.exe", under: setupData, maxDepth: 1) != nil {
+            appendLog("Detected Heavy Gear II disc layout in \(setupData.lastPathComponent)/; copying game files...")
+            try mergeDirectoryContents(from: setupData, to: extractedDir, overwrite: false)
+
+            if let dataE = findCaseInsensitiveDir(named: "data_e", under: setupDir, maxDepth: 1) {
+                appendLog("Applying English language overrides from Setup/data_e/...")
+                try mergeDirectoryContents(from: dataE, to: extractedDir, overwrite: true)
+            }
+            if let moviesSrc = findCaseInsensitiveDir(named: "movies", under: setupDir, maxDepth: 1) {
+                let shellDir = findCaseInsensitiveDir(named: "Shell", under: extractedDir, maxDepth: 1)
+                    ?? extractedDir.appendingPathComponent("Shell", isDirectory: true)
+                let moviesDst = findCaseInsensitiveDir(named: "movies", under: shellDir, maxDepth: 1)
+                    ?? shellDir.appendingPathComponent("movies", isDirectory: true)
+                appendLog("Copying AVI cutscenes from Setup/movies/ to \(moviesDst.path)...")
+                try mergeDirectoryContents(from: moviesSrc, to: moviesDst, overwrite: false)
+            }
+            if let hprof = findCaseInsensitiveDir(named: "hprofile", under: setupDir, maxDepth: 1),
+               let cfgSrc = findCaseInsensitiveFile(named: "options.cfg", under: hprof, maxDepth: 1) {
+                let cfgDst = extractedDir.appendingPathComponent("options.cfg")
+                if !fm.fileExists(atPath: cfgDst.path) {
+                    try? fm.copyItem(at: cfgSrc, to: cfgDst)
+                }
+            }
+            // Optional: extract earpds.dll from Setup/iasinst.exe via Wine/CrossOver if available
+            if findCaseInsensitiveFile(named: "earpds.dll", under: extractedDir, maxDepth: 1) == nil,
+               let iasInst = findCaseInsensitiveFile(named: "iasinst.exe", under: setupDir, maxDepth: 1),
+               let wineBin = findWineBinary() {
+                appendLog("Extracting EAR DirectSound driver (earpds.dll) via Wine/CrossOver...")
+                tryExtractViaWine(wineBin: wineBin, installer: iasInst, args: ["/s"], extractedDir: extractedDir)
+            }
+            return
+        }
+
+        // Strategy 2: Flat disc layout (Heavy Gear 2.exe at ISO root)
+        if findCaseInsensitiveFile(named: "Heavy Gear 2.exe", under: mountPoint, maxDepth: 1) != nil {
+            appendLog("Detected flat disc layout at ISO root; copying game files...")
+            try mergeDirectoryContents(from: mountPoint, to: extractedDir, overwrite: false)
+            return
+        }
+
+        // Strategy 3: InstallShield CAB archive (root or subdirectories up to depth 3)
+        if let cabURL = findCaseInsensitiveFile(named: "data1.cab", under: mountPoint, maxDepth: 3) {
             if let unshield = findExecutable("unshield") {
-                appendLog("Found InstallShield archive (\(cabURL.lastPathComponent)); extracting with unshield...")
+                appendLog("Found InstallShield archive (\(cabURL.path)); trying unshield -O...")
                 let tmpUnpack = extractedDir.deletingLastPathComponent().appendingPathComponent("_unshield_tmp", isDirectory: true)
                 try? fm.removeItem(at: tmpUnpack)
                 try fm.createDirectory(at: tmpUnpack, withIntermediateDirectories: true)
                 defer { try? fm.removeItem(at: tmpUnpack) }
-                _ = try? runProcessOutput(unshield, args: ["-d", tmpUnpack.path, "x", cabURL.path])
-                if let exeFound = findCaseInsensitiveFile(named: "Heavy Gear 2.exe", under: tmpUnpack, maxDepth: 4) {
-                    let rootOnCab = exeFound.deletingLastPathComponent()
-                    try mergeDirectoryContents(from: rootOnCab, to: extractedDir)
-                } else {
-                    try mergeDirectoryContents(from: tmpUnpack, to: extractedDir)
+
+                _ = try? runProcessOutput(unshield, args: ["-O", "-d", tmpUnpack.path, "x", cabURL.path])
+                if findCaseInsensitiveFile(named: "Heavy Gear 2.exe", under: tmpUnpack, maxDepth: 5) == nil {
+                    appendLog("Retrying unshield without -O...")
+                    _ = try? runProcessOutput(unshield, args: ["-d", tmpUnpack.path, "x", cabURL.path])
                 }
+                if let exeFound = findCaseInsensitiveFile(named: "Heavy Gear 2.exe", under: tmpUnpack, maxDepth: 5) {
+                    try mergeDirectoryContents(from: exeFound.deletingLastPathComponent(), to: extractedDir, overwrite: false)
+                    return
+                }
+                appendLog("unshield could not extract Heavy Gear 2.exe from \(cabURL.lastPathComponent) (InstallShield 5 obfuscation/custom format).")
             } else {
-                appendLog("Note: data1.cab detected on ISO, but `unshield` is not installed (`brew install unshield`). Trying flat copy / checking existing files...")
+                appendLog("Found data1.cab, but `unshield` is not installed (`brew install unshield`).")
             }
         }
 
-        // Copy flat disc layout folders/files (if any game files live directly on the ISO)
-        try mergeDirectoryContents(from: mountPoint, to: extractedDir)
+        // Strategy 4: Fallback to Wine / CrossOver SETUP.EXE if installed
+        if let setupExe = findCaseInsensitiveFile(named: "SETUP.EXE", under: mountPoint, maxDepth: 2) {
+            if let wineBin = findWineBinary() {
+                appendLog("Running disc installer via Wine/CrossOver: \(setupExe.path)...")
+                tryExtractViaWine(wineBin: wineBin, installer: setupExe, args: [], extractedDir: extractedDir)
+                if findCaseInsensitiveFile(named: "Heavy Gear 2.exe", under: extractedDir, maxDepth: 1) != nil {
+                    return
+                }
+            }
+            throw CmdError(message: "Could not extract Heavy Gear 2.exe from \(isoURL.lastPathComponent). Run `\(setupExe.lastPathComponent)` once in CrossOver or Wine (`brew install --cask wine-stable`), install to a folder, and select that extracted folder.")
+        }
+
+        throw CmdError(message: "Unrecognized disc layout in \(isoURL.lastPathComponent): neither Setup/data/Heavy Gear 2.exe, data1.cab, nor SETUP.EXE succeeded.")
+    }
+
+    private func findWineBinary() -> String? {
+        if let w = findExecutable("wine") { return w }
+        let crossOverWine = "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine"
+        if fm.isExecutableFile(atPath: crossOverWine) { return crossOverWine }
+        return nil
+    }
+
+    private func tryExtractViaWine(wineBin: String, installer: URL, args: [String], extractedDir: URL) {
+        let prefix = extractedDir.deletingLastPathComponent().appendingPathComponent("_wine_tmp", isDirectory: true)
+        try? fm.removeItem(at: prefix)
+        try? fm.createDirectory(at: prefix, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: prefix) }
+
+        _ = try? runProcessOutput(
+            wineBin,
+            args: [installer.path] + args,
+            cwd: installer.deletingLastPathComponent(),
+            extraEnv: ["WINEPREFIX": prefix.path, "WINEDEBUG": "-all"],
+            timeoutSeconds: args.contains("/s") ? 20 : 60
+        )
+        let driveC = prefix.appendingPathComponent("drive_c", isDirectory: true)
+        if let exeFound = findCaseInsensitiveFile(named: "Heavy Gear 2.exe", under: driveC, maxDepth: 5) {
+            try? mergeDirectoryContents(from: exeFound.deletingLastPathComponent(), to: extractedDir, overwrite: false)
+        }
+        if let earDst = findCaseInsensitiveFile(named: "earpds.dll", under: driveC, maxDepth: 5) {
+            let dst = extractedDir.appendingPathComponent("earpds.dll")
+            if !fm.fileExists(atPath: dst.path) {
+                try? fm.copyItem(at: earDst, to: dst)
+                appendLog("Installed earpds.dll from Wine prefix.")
+            }
+        }
+    }
+
+    private func findCaseInsensitiveDir(named target: String, under root: URL, maxDepth: Int) -> URL? {
+        guard let enumerator = fm.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+        let baseComponents = root.pathComponents.count
+        while let item = enumerator.nextObject() as? URL {
+            let depth = item.pathComponents.count - baseComponents
+            if depth > maxDepth {
+                enumerator.skipDescendants()
+                continue
+            }
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: item.path, isDirectory: &isDir), isDir.boolValue,
+               item.lastPathComponent.caseInsensitiveCompare(target) == .orderedSame {
+                return item
+            }
+        }
+        return nil
     }
 
     private func mountISO(_ isoURL: URL) throws -> URL {
@@ -336,7 +448,7 @@ final class BuilderModel: ObservableObject {
         throw CmdError(message: "ISO attached, but no mount-point found in hdiutil output.")
     }
 
-    private func mergeDirectoryContents(from src: URL, to dst: URL) throws {
+    private func mergeDirectoryContents(from src: URL, to dst: URL, overwrite: Bool = false) throws {
         try fm.createDirectory(at: dst, withIntermediateDirectories: true)
         let children = try fm.contentsOfDirectory(at: src, includingPropertiesForKeys: [.isDirectoryKey])
         for item in children {
@@ -348,8 +460,11 @@ final class BuilderModel: ObservableObject {
             var isDir: ObjCBool = false
             fm.fileExists(atPath: item.path, isDirectory: &isDir)
             if isDir.boolValue {
-                try mergeDirectoryContents(from: item, to: target)
-            } else if !fm.fileExists(atPath: target.path) {
+                try mergeDirectoryContents(from: item, to: target, overwrite: overwrite)
+            } else if overwrite || !fm.fileExists(atPath: target.path) {
+                if overwrite && fm.fileExists(atPath: target.path) {
+                    try? fm.removeItem(at: target)
+                }
                 try fm.copyItem(at: item, to: target)
             }
         }
@@ -548,8 +663,45 @@ final class BuilderModel: ObservableObject {
         )
 
         let gameApp = outputDir.appendingPathComponent("Heavy Gear 2.app", isDirectory: true)
+        let macOSDir = gameApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        let resDir = gameApp.appendingPathComponent("Contents/Resources", isDirectory: true)
+        let binDst = macOSDir.appendingPathComponent("HeavyGear2-bin")
+        let entryExe = macOSDir.appendingPathComponent("HeavyGear2")
+        let cacheBin = buildCache.appendingPathComponent("heavy gear 2")
+
+        // Make Heavy Gear 2.app self-contained so Finder double-click resolves relative ./Shell and ./Music paths
+        try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: resDir, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: cacheBin.path) {
+            try? fm.removeItem(at: binDst)
+            try fm.copyItem(at: cacheBin, to: binDst)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binDst.path)
+        } else if fm.fileExists(atPath: entryExe.path),
+                  let head = try? Data(contentsOf: entryExe).prefix(2),
+                  String(data: head, encoding: .utf8) != "#!" {
+            try? fm.removeItem(at: binDst)
+            try fm.moveItem(at: entryExe, to: binDst)
+        }
+
+        let gameDirFile = resDir.appendingPathComponent("hg2-game-dir")
+        try extractedDir.path.write(to: gameDirFile, atomically: true, encoding: .utf8)
+
+        let wrapper = """
+        #!/bin/sh
+        CONTENTS="$(cd "$(dirname "$0")/.." && pwd)"
+        if [ -f "$CONTENTS/Resources/hg2-game-dir" ]; then
+            GAME_DIR="$(cat "$CONTENTS/Resources/hg2-game-dir")"
+            if [ -d "$GAME_DIR" ]; then
+                cd "$GAME_DIR" || exit 1
+            fi
+        fi
+        exec "$CONTENTS/MacOS/HeavyGear2-bin" "$@"
+        """
+        try wrapper.write(to: entryExe, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: entryExe.path)
+
         try runProcess("/usr/bin/codesign", args: ["-s", "-", "-f", "--deep", gameApp.path])
-        appendLog("Signed \(gameApp.path)")
+        appendLog("Packaged self-contained & signed \(gameApp.path)")
     }
 
     private func writeLauncherScript(workRoot: URL, extractedDir: URL, gameApp: URL) throws {
@@ -617,7 +769,7 @@ final class BuilderModel: ObservableObject {
     }
 
     @discardableResult
-    private func runProcessOutput(_ launchPath: String, args: [String], cwd: URL? = nil, extraEnv: [String: String] = [:], streamLogs: Bool = false, separateStderr: Bool = false) throws -> String {
+    private func runProcessOutput(_ launchPath: String, args: [String], cwd: URL? = nil, extraEnv: [String: String] = [:], streamLogs: Bool = false, separateStderr: Bool = false, timeoutSeconds: TimeInterval? = nil) throws -> String {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: launchPath)
         proc.arguments = args
@@ -650,7 +802,16 @@ final class BuilderModel: ObservableObject {
         }
 
         try proc.run()
+        var timerWork: DispatchWorkItem?
+        if let secs = timeoutSeconds {
+            let item = DispatchWorkItem {
+                if proc.isRunning { proc.terminate() }
+            }
+            timerWork = item
+            DispatchQueue.global().asyncAfter(deadline: .now() + secs, execute: item)
+        }
         proc.waitUntilExit()
+        timerWork?.cancel()
         pipe.fileHandleForReading.readabilityHandler = nil
         let rem = pipe.fileHandleForReading.readDataToEndOfFile()
         if !rem.isEmpty {
