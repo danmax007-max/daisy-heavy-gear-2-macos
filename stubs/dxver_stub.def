@@ -1,0 +1,10 @@
+LIBRARY Dxver.dll
+EXPORTS
+    DirectXInstalled_3                                        @1
+    DirectXInstalled_3a                                       @2
+    DirectXInstalled_5                                        @3
+    GetTheVersion                                             @4
+    VersionCompare                                            @5
+    MicrosoftDirectXInstalled2 = MicrosoftDirectXInstalled2@4 @6
+    MicrosoftDirectXInstalled3 = MicrosoftDirectXInstalled3@8 @7
+    MicrosoftDirectXInstalled  = MicrosoftDirectXInstalled@4  @8

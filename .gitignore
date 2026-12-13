@@ -1,0 +1,46 @@
+# Copyrighted game data, disc images, extracted assets, and commercial binaries
+HeavyGear2_Extracted/
+Backup_Packed/
+*.iso
+*.ISO
+*.cdr
+*.CDR
+*.bin
+*.BIN
+*.cue
+*.CUE
+*.cab
+*.CAB
+*.hdr
+*.HDR
+*.exe
+*.EXE
+*.dll
+*.DLL
+*.wav
+*.WAV
+*.avi
+*.AVI
+*.prj
+*.PRJ
+*.tga
+*.TGA
+*.ttf
+*.TTF
+
+# Build artifacts, app bundles, upstream clone, and Python environments
+Output/
+build_cache/
+*.app/
+daisy/
+daisy-venv/
+__pycache__/
+*.pyc
+
+# Logs, backups, and macOS metadata
+*.log
+*.bak
+*.bak*
+*~
+.DS_Store
+._*

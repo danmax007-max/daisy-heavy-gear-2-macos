@@ -1,0 +1,161 @@
+diff --git a/runtime/client_misc.c b/runtime/client_misc.c
+index 0c9aafb..e433763 100644
+--- a/runtime/client_misc.c
++++ b/runtime/client_misc.c
+@@ -205,6 +205,83 @@ NATIVE(winmm, mixerGetLineControlsA, 3) { return 6; }
+ NATIVE(winmm, mixerGetControlDetailsA, 3) { return 6; }
+ NATIVE(winmm, mixerSetControlDetails, 3) { return 6; }
+ 
++/* Virtual CD-Audio MCI device (satisfies Red Book TOC / track-length checks and CD music queries) */
++static uint32_t g_mci_mode = 0x020du;     /* MCI_MODE_STOP */
++static uint32_t g_mci_timefmt = 0x0002u;  /* MCI_FORMAT_MSF */
++static const uint32_t g_mci_track_msf[19] = {
++    0x002c382eu, 0x00001102u, 0x00000101u, 0x00002f01u, 0x00001401u,
++    0x00000502u, 0x00000a01u, 0x00000b02u, 0x00001f01u, 0x00000502u,
++    0x00001f01u, 0x00000a01u, 0x00001201u, 0x00000602u, 0x00002301u,
++    0x00001001u, 0x00001801u, 0x00003b00u, 0x004a0d01u
++};
++static uint32_t mci_msf_to_ms(uint32_t msf) {
++    uint32_t m = msf & 0xffu, s = (msf >> 8) & 0xffu, f = (msf >> 16) & 0xffu;
++    return ((m * 60u + s) * 1000u) + (f * 1000u) / 75u;
++}
++NATIVE(winmm, mciSendCommandA, 4) {
++    uint32_t msg = a[1], fl = a[2];
++    uint32_t *p = a[3] ? (uint32_t *)P(a[3]) : 0;
++    switch (msg) {
++    case 0x0803u: /* MCI_OPEN */
++        if (p) p[1] = 1; /* wDeviceID */
++        g_mci_mode = 0x020du;
++        g_mci_timefmt = 0x0002u;
++        return 0;
++    case 0x0804u: /* MCI_CLOSE */
++        g_mci_mode = 0x020du;
++        return 0;
++    case 0x0806u: /* MCI_PLAY */
++        g_mci_mode = 0x020eu; /* MCI_MODE_PLAY */
++        return 0;
++    case 0x0807u: /* MCI_SEEK */
++        return 0;
++    case 0x0808u: /* MCI_STOP */
++    case 0x0809u: /* MCI_PAUSE */
++        g_mci_mode = 0x020du;
++        return 0;
++    case 0x080du: /* MCI_SET */
++        if (p && (fl & 0x0400u)) g_mci_timefmt = p[1];
++        return 0;
++    case 0x0810u: /* MCI_SYSINFO */
++        if (p && p[1]) {
++            if (fl & 0x0100u) { /* MCI_SYSINFO_QUANTITY */
++                *(uint32_t *)P(p[1]) = 1;
++            } else if (fl & 0x0400u) { /* MCI_SYSINFO_NAME */
++                uint32_t cap = p[2] ? p[2] : 8;
++                snprintf((char *)P(p[1]), cap, "cdaudio");
++            }
++        }
++        return 0;
++    case 0x0814u: /* MCI_STATUS */
++        if (p) {
++            uint32_t item = p[2], track = p[3], ret = 0;
++            if (item == 1u) { /* MCI_STATUS_LENGTH */
++                uint32_t msf = 0x002d384au; /* ~74:56.45 total */
++                if ((fl & 0x0010u) && track >= 1u && track <= 19u) msf = g_mci_track_msf[track - 1u];
++                ret = (g_mci_timefmt == 0u) ? mci_msf_to_ms(msf) : msf;
++            } else if (item == 2u) { /* MCI_STATUS_POSITION */
++                ret = (g_mci_timefmt == 0u) ? 4496000u : 0x002d384au;
++            } else if (item == 3u) { /* MCI_STATUS_NUMBER_OF_TRACKS */
++                ret = 19u;
++            } else if (item == 4u) { /* MCI_STATUS_MODE */
++                ret = g_mci_mode;
++            } else if (item == 5u || item == 7u) { /* MEDIA_PRESENT / READY */
++                ret = 1u;
++            } else if (item == 0x4001u) { /* MCI_CDA_STATUS_TYPE_TRACK */
++                ret = (track >= 2u && track <= 19u) ? 0x4002u : 0x4003u;
++            }
++            p[1] = ret;
++        }
++        return 0;
++    default:
++        return 0;
++    }
++}
++NATIVE(winmm, mciGetErrorStringA, 3) {
++    if (a[1] && a[2]) *(char *)P(a[1]) = 0;
++    return 1;
++}
++
+ /* ---------------- ole32 / oleaut32 / crypt32 / psapi / avifil32 / advapi32 / dbghelp ---------------- */
+ NATIVE(ole32, CoInitialize, 1) { return 0; }
+ NATIVE(ole32, CoInitializeEx, 2) { return 0; }
+diff --git a/runtime/k32_files.c b/runtime/k32_files.c
+index 0facfb3..9787d69 100644
+--- a/runtime/k32_files.c
++++ b/runtime/k32_files.c
+@@ -283,12 +283,38 @@ NATIVE(kernel32, GetDiskFreeSpaceA, 5) {
+     *(uint32_t *)P(a[1]) = 8; *(uint32_t *)P(a[2]) = 512; *(uint32_t *)P(a[3]) = clusters; *(uint32_t *)P(a[4]) = clusters * 2;
+     return 1;
+ }
+-NATIVE(kernel32, GetDriveTypeA, 1) { return 3; }
+-NATIVE(kernel32, GetDriveTypeW, 1) { return 3; }
+-NATIVE(kernel32, GetLogicalDrives, 0) { return 4; }
++NATIVE(kernel32, GetDriveTypeA, 1) {
++    if (a[0]) {
++        const char *s = P(a[0]);
++        if (tolower((unsigned char)s[0]) == 'd' && s[1] == ':') return 5;   /* DRIVE_CDROM */
++    }
++    return 3;   /* DRIVE_FIXED */
++}
++NATIVE(kernel32, GetDriveTypeW, 1) {
++    if (a[0]) {
++        const uint16_t *s = P(a[0]);
++        if ((s[0] == 'D' || s[0] == 'd') && s[1] == ':') return 5;         /* DRIVE_CDROM */
++    }
++    return 3;   /* DRIVE_FIXED */
++}
++NATIVE(kernel32, GetLogicalDrives, 0) { return 4 | 8; }                     /* C: and D: */
++NATIVE(kernel32, GetLogicalDriveStringsA, 2) {
++    static const char drives[] = "C:\\\0D:\\\0";
++    if (a[0] < 9 || !a[1]) return 9;
++    memcpy(P(a[1]), drives, 9);
++    return 8;
++}
+ NATIVE(kernel32, GetVolumeInformationA, 8) {
+-    if (a[1]) strcpy(P(a[1]), "MAC"); if (a[3]) *(uint32_t *)P(a[3]) = 0x12345678;
+-    if (a[4]) *(uint32_t *)P(a[4]) = 255; if (a[5]) *(uint32_t *)P(a[5]) = 0x3; if (a[6]) strcpy(P(a[6]), "NTFS");
++    int is_cd = 0;
++    if (a[0]) {
++        const char *s = P(a[0]);
++        if (tolower((unsigned char)s[0]) == 'd' && s[1] == ':') is_cd = 1;
++    }
++    if (a[1]) strcpy(P(a[1]), is_cd ? "HG2" : "MAC");
++    if (a[3]) *(uint32_t *)P(a[3]) = 0x12345678;
++    if (a[4]) *(uint32_t *)P(a[4]) = 255;
++    if (a[5]) *(uint32_t *)P(a[5]) = 0x3;
++    if (a[6]) strcpy(P(a[6]), is_cd ? "CDFS" : "NTFS");
+     return 1;
+ }
+ 
+diff --git a/w64/user32.m b/w64/user32.m
+index 10a223e..69f6d04 100644
+--- a/w64/user32.m
++++ b/w64/user32.m
+@@ -112,7 +112,8 @@ - (void)windowDidMove:(id)n { [self moved]; }
+ static int g_clip, g_letgo, g_cursor_hidden; static volatile int g_owned = 1;
+ static void mouse_apply(void) {   /* main thread */
+     int own = NSApp.isActive && !g_letgo; if (own != g_owned && getenv("W64_TRACE")) fprintf(stderr, "w64: mouse %s\n", own ? "taken by the game" : "given back"); g_owned = own;
+-    CGAssociateMouseAndMouseCursorPosition(!(own && g_clip));
++    /* In PE2_WINDOWED=1, keep mouse/cursor associated so absolute GetCursorPos & locationInWindow stay live 1:1. */
++    CGAssociateMouseAndMouseCursorPosition(!(own && g_clip && !getenv("PE2_WINDOWED")));
+     int hide = own && g_hide; if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
+ }
+ static void mouse_watch(void) {   /* main thread, once */
+@@ -202,8 +203,8 @@ static int64_t cbt(int code, uint64_t wp, int64_t lp) {
+ static uint8_t keyst(int k) { k &= 255; uint8_t v = g_key[k] & 0x80; if (k == 0x14) v |= ([NSEvent modifierFlags] & NSEventModifierFlagCapsLock) ? 1 : 0; else if (k == 0x90) v |= 1; else v |= g_tog[k] & 1; return v; }
+ U(GetKeyState, int16_t, int k) { uint8_t v = keyst(k); return (int16_t)((v & 0x80 ? 0x8000 : 0) | (v & 1)); }
+ U(GetKeyboardState, int, uint8_t *o) { for (int i = 0; i < 256; i++) o[i] = keyst(i); return 1; }
+-U(GetCursorPos, int, int32_t *p) { if (g_tcur_on) { p[0] = g_tcur[0]; p[1] = g_tcur[1]; return 1; } NSPoint m = [NSEvent mouseLocation]; p[0] = m.x; p[1] = w64_screen().height - m.y; return 1; }
+-U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } { static int n; if (getenv("W64_TRACE") && n++ < 3) fprintf(stderr, "w64: SetCursorPos %d,%d owned %d\n", x, y, g_owned); } if (!g_owned) return 1; CGWarpMouseCursorPosition(CGPointMake(x, y)); return 1; }
++U(GetCursorPos, int, int32_t *p) { if (g_tcur_on) { p[0] = g_tcur[0]; p[1] = g_tcur[1]; return 1; } if (getenv("PE2_WINDOWED") && g_focus && g_focus->win) { p[0] = (int32_t)g_mx; p[1] = (int32_t)g_my; return 1; } NSPoint m = [NSEvent mouseLocation]; p[0] = m.x; p[1] = w64_screen().height - m.y; return 1; }
++U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } { static int n; if (getenv("W64_TRACE") && n++ < 3) fprintf(stderr, "w64: SetCursorPos %d,%d owned %d\n", x, y, g_owned); } if (getenv("PE2_WINDOWED")) { g_mx = x; g_my = y; return 1; } if (!g_owned) return 1; CGEventSourceSetLocalEventsSuppressionInterval(NULL, 0.0); CGWarpMouseCursorPosition(CGPointMake(x, y)); return 1; }
+ U(ShowCursor, int, int s) { static int c; c += s ? 1 : -1; int h = c < 0; if (h != g_hide) { g_hide = h; on_main(^{ mouse_apply(); }); } return c; }
+ U(ClipCursor, int, const int32_t *r) { int k = r != 0; if (k != g_clip) { g_clip = k; on_main(^{ mouse_apply(); }); } return 1; }
+ U(GetDesktopWindow, void *, void) { return &g_desk; }
