@@ -671,13 +671,19 @@ final class BuilderModel: ObservableObject {
         )
 
         let gameApp = outputDir.appendingPathComponent("Heavy Gear 2.app", isDirectory: true)
-        let macOSDir = gameApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
-        let resDir = gameApp.appendingPathComponent("Contents/Resources", isDirectory: true)
+        let contentsDir = gameApp.appendingPathComponent("Contents", isDirectory: true)
+        let macOSDir = contentsDir.appendingPathComponent("MacOS", isDirectory: true)
+        let resDir = contentsDir.appendingPathComponent("Resources", isDirectory: true)
+        let infoPlistURL = contentsDir.appendingPathComponent("Info.plist")
         let binDst = macOSDir.appendingPathComponent("HeavyGear2-bin")
         let entryExe = macOSDir.appendingPathComponent("HeavyGear2")
-        let cacheBin = buildCache.appendingPathComponent("heavy gear 2")
 
-        // Make Heavy Gear 2.app self-contained so Finder double-click resolves relative ./Shell and ./Music paths
+        let expectedBinName = exeURL.deletingPathExtension().lastPathComponent.lowercased()
+        let expectedCacheBin = buildCache.appendingPathComponent(expectedBinName)
+        let fallbackCacheBin = buildCache.appendingPathComponent("heavy gear 2")
+        let cacheBin = fm.fileExists(atPath: expectedCacheBin.path) ? expectedCacheBin : fallbackCacheBin
+
+        // Create a valid macOS .app bundle with Info.plist and make Heavy Gear 2.app self-contained
         try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: resDir, withIntermediateDirectories: true)
         if fm.fileExists(atPath: cacheBin.path) {
@@ -689,7 +695,40 @@ final class BuilderModel: ObservableObject {
                   String(data: head, encoding: .utf8) != "#!" {
             try? fm.removeItem(at: binDst)
             try fm.moveItem(at: entryExe, to: binDst)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binDst.path)
         }
+
+        guard fm.fileExists(atPath: binDst.path) else {
+            throw CmdError(message: "Linked arm64 binary not found at \(expectedCacheBin.path) or \(fallbackCacheBin.path).")
+        }
+
+        let infoPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+        \t<key>CFBundleExecutable</key>
+        \t<string>HeavyGear2</string>
+        \t<key>CFBundleIdentifier</key>
+        \t<string>com.nullmoth.daisy.HeavyGear2</string>
+        \t<key>CFBundleName</key>
+        \t<string>Heavy Gear 2</string>
+        \t<key>CFBundlePackageType</key>
+        \t<string>APPL</string>
+        \t<key>CFBundleShortVersionString</key>
+        \t<string>1.0</string>
+        \t<key>CFBundleVersion</key>
+        \t<string>1</string>
+        \t<key>LSAppNapIsDisabled</key>
+        \t<true/>
+        \t<key>LSMinimumSystemVersion</key>
+        \t<string>13.0</string>
+        \t<key>NSHighResolutionCapable</key>
+        \t<true/>
+        </dict>
+        </plist>
+        """
+        try infoPlist.write(to: infoPlistURL, atomically: true, encoding: .utf8)
 
         let gameDirFile = resDir.appendingPathComponent("hg2-game-dir")
         try extractedDir.path.write(to: gameDirFile, atomically: true, encoding: .utf8)
@@ -708,6 +747,9 @@ final class BuilderModel: ObservableObject {
         try wrapper.write(to: entryExe, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: entryExe.path)
 
+        try? fm.removeItem(at: outputDir.appendingPathComponent("bin_split_tmp"))
+
+        try runProcess("/usr/bin/codesign", args: ["-s", "-", "-f", binDst.path])
         try runProcess("/usr/bin/codesign", args: ["-s", "-", "-f", "--deep", gameApp.path])
         appendLog("Packaged self-contained & signed \(gameApp.path)")
     }
