@@ -10,6 +10,7 @@ Clean patches, uncompressed Win32 replacement stubs (`anet2.dll`, `Dxver.dll`), 
 
 | Path | Description |
 | :--- | :--- |
+| `builder-app/` | Native Apple Silicon SwiftUI GUI (`HG2 Mac Builder.app`) supporting **Extracted Game Folders**, **`.iso` disc images** (auto-mounted read-only with `hdiutil` and extracted cleanly), and **`.bin`/`.cue` discs** (split + WAV extraction via `bchunk` + `ffmpeg`). |
 | `Launch Heavy Gear 2.command` | Interactive launcher that prompts `Enable Metal Performance HUD? [y/N]:` (`MTL_HUD_ENABLED=1`) and launches `Heavy Gear 2.app` from `HeavyGear2_Extracted`. |
 | `patches/daisy-hg2-arm64.patch` | Complete diff against [`nullmoth/daisy`](https://github.com/nullmoth/daisy) `v1.3` (`ad7f83d`). |
 | `patches/daisy-files/runtime/d3d6.m` | Direct3D 6 (`IDirect3D3`/`IDirect3DDevice3`) -> Metal backend with `CAMetalLayer` presentation (`MTL_HUD_ENABLED=1` support) and per-primitive 9-zone 4K HUD scaling. |
@@ -28,6 +29,17 @@ Clean patches, uncompressed Win32 replacement stubs (`anet2.dll`, `Dxver.dll`), 
 - **Indeo 5 `.AVI` Cutscenes (`runtime/client_misc.c`):** Implements DirectShow `CLSID_AMMultiMediaStream` (`{49c47ce5}`) + `AVIFIL32` decoding via Homebrew `ffmpeg` (`IV50`) and Core Audio `AudioQueue`.
 - **3D SFX & Red Book CD Music (`runtime/dsound.c`, `runtime/client_misc.c`, `runtime/loader.c`):** `CoCreateInstance(CLSID_DirectSound)`, `mmio*`, primary/secondary DirectSound mixing, `earpds.dll` reload fix, virtual CD-Audio `WINMM.dll!mixer*`, and Red Book `mciSendCommandA` (`AudioQueue`) playback for tracks `02..19`.
 - **macOS `arm64` Compatibility (`runtime/lowheap.c`, `w64/user32.m`, `runtime/crt32.c`):** 16 KB page rounding (`0x4000`) on `arm64`, true fullscreen Dock/menu-bar hiding, DirectInput / mouse capture fixes, CD-ROM drive checks (`GetLogicalDriveStringsA`, `GetVolumeInformationA`), and `EOF` handling.
+
+---
+
+## GUI App (`HG2 Mac Builder.app`)
+
+Pre-built binaries are published on [GitHub Releases](https://github.com/danmax007-max/daisy-heavy-gear-2-macos/releases), or can be built locally with `./builder-app/build_builder_app.sh`.
+
+**Supported Input Sources:**
+- **Extracted Game Folder:** Point directly to an already-installed/extracted *Heavy Gear II* directory (plus an optional `Music/` folder for `track02.wav`–`track19.wav`).
+- **ISO Disc Image (`.iso`):** Automatically mounted read-only via `hdiutil`, unpacked (via `unshield` / flat layout copy) into `~/Library/Application Support/HG2MacBuilder/HeavyGear2_Extracted`, staged with `SETUP/LOOP.WAV`, and always cleanly detached even on error.
+- **BIN/CUE Disc Image (`.bin` + `.cue`):** When `bchunk` (`brew install bchunk`) is installed, splits out the data `.iso` and converts `track02`–`track19` Red Book audio to WAV automatically before building.
 
 ---
 

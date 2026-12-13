@@ -31,6 +31,7 @@ Backup_Packed/
 # Build artifacts, app bundles, upstream clone, and Python environments
 Output/
 build_cache/
+builder-app/build/
 *.app/
 daisy/
 daisy-venv/
